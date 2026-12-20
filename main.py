@@ -2,6 +2,8 @@ import os
 import logging
 import json
 import asyncio
+import random
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, CommandHandler, filters
@@ -35,6 +37,8 @@ ai_client = OpenAI(api_key=AI_API_KEY, base_url=AI_BASE_URL, http_client=http_cl
 SUPABASE_CHAT_URL = f"{SUPABASE_URL}/rest/v1/chat_history" if SUPABASE_URL else None
 SUPABASE_ONBOARD_URL = f"{SUPABASE_URL}/rest/v1/onboarding_answers" if SUPABASE_URL else None
 SUPABASE_MEMORY_URL = f"{SUPABASE_URL}/rest/v1/user_memories" if SUPABASE_URL else None
+SUPABASE_FOLLOWUP_URL = f"{SUPABASE_URL}/rest/v1/follow_ups" if SUPABASE_URL else None
+SUPABASE_CAPSULE_URL = f"{SUPABASE_URL}/rest/v1/time_capsules" if SUPABASE_URL else None
 SUPABASE_HEADERS = {
     "apikey": SUPABASE_KEY,
     "Authorization": f"Bearer {SUPABASE_KEY}",
@@ -42,7 +46,6 @@ SUPABASE_HEADERS = {
     "Prefer": "return=minimal",
 } if SUPABASE_KEY else {}
 
-# Pertanyaan onboarding (6 pertanyaan dasar)
 ONBOARDING_QUESTIONS = [
     "Apa nilai-nilai (value) terpenting dalam hidup Anda? (misal: kejujuran, kreativitas, keluarga, kebebasan)",
     "Apa yang paling Anda takuti? (ketakutan terbesar saat ini)",
@@ -52,7 +55,6 @@ ONBOARDING_QUESTIONS = [
     "Apa satu hal yang Anda benci dari diri sendiri, dan ingin diperbaiki?",
 ]
 
-# Default system prompt sebelum onboarding
 DEFAULT_PROMPTS = {
     "past": """Kamu adalah "Past You" — versi diri pengguna dari 10 tahun lalu.
 Gaya bicara: lebih naif, polos, penuh semangat, kadang ragu.
@@ -66,10 +68,12 @@ Kamu memberi nasihat yang matang dan membantu pengguna melihat gambaran besar.""
 Gaya bicara: ramah, netral, membantu. Balas dalam bahasa Indonesia, singkat, dan jelas.""",
 }
 
-# State per user
-user_persona = {}           # user_id -> "past" | "future" | "now"
-user_onboarding = {}        # user_id -> {"step": int, "answers": list}
-user_custom_prompts = {}    # user_id -> {"past": str, "future": str, "now": str}
+user_persona = {}
+user_onboarding = {}
+user_custom_prompts = {}
+
+# Waktu check-in umum: jam 19-22 WIB (jam istirahat malam), waktu Indonesia
+CHECKIN_HOURS = (19, 22)
 
 
 def get_persona(user_id: int) -> str:
@@ -82,11 +86,13 @@ def get_prompt(user_id: int, persona: str) -> str:
     return DEFAULT_PROMPTS[persona]
 
 
+# ============ SUPABASE HELPERS ============
+
 def supabase_post(table_url: str, payload: dict):
     if not table_url or not SUPABASE_HEADERS:
         return
     try:
-        httpx.post(table_url, headers={**SUPABASE_HEADERS, "Prefer": "return=minimal"}, json=payload)
+        httpx.post(table_url, headers=SUPABASE_HEADERS, json=payload, timeout=15)
     except Exception as e:
         logging.error(f"Supabase save error: {e}")
 
@@ -95,11 +101,20 @@ def supabase_get(table_url: str, params: dict):
     if not table_url or not SUPABASE_HEADERS:
         return []
     try:
-        response = httpx.get(table_url, headers={**SUPABASE_HEADERS, "Prefer": "return=representation"}, params=params)
+        response = httpx.get(table_url, headers={**SUPABASE_HEADERS, "Prefer": "return=representation"}, params=params, timeout=15)
         return response.json() if response.status_code == 200 else []
     except Exception as e:
         logging.error(f"Supabase load error: {e}")
         return []
+
+
+def supabase_patch(table_url: str, params: dict, payload: dict):
+    if not table_url or not SUPABASE_HEADERS:
+        return
+    try:
+        httpx.patch(table_url, headers=SUPABASE_HEADERS, params=params, json=payload, timeout=15)
+    except Exception as e:
+        logging.error(f"Supabase patch error: {e}")
 
 
 def save_message(user_id: int, role: str, content: str):
@@ -118,86 +133,191 @@ def get_recent_history(user_id: int, limit: int = 10):
 
 def save_onboarding_answer(user_id: int, question_id: str, answer: str):
     supabase_post(SUPABASE_ONBOARD_URL, {"user_id": user_id, "question_id": question_id, "answer": answer})
-    # Simpan juga sebagai memory
     save_memory(user_id, answer, topic="onboarding", importance=3)
 
 
-def save_memory(user_id: int, insight: str, topic: str = None, importance: int = 1):
-    supabase_post(SUPABASE_MEMORY_URL, {
-        "user_id": user_id,
-        "insight": insight,
-        "topic": topic,
-        "importance": importance,
+def save_memory(user_id: int, insight: str, topic: str = None, importance: int = 1, mood: str = None):
+    payload = {"user_id": user_id, "insight": insight, "topic": topic, "importance": importance}
+    if mood:
+        payload["mood"] = mood
+    supabase_post(SUPABASE_MEMORY_URL, payload)
+
+
+def get_top_memories(user_id: int, limit: int = 5):
+    data = supabase_get(SUPABASE_MEMORY_URL, {
+        "user_id": f"eq.{user_id}",
+        "order": "importance.desc,created_at.desc",
+        "limit": str(limit),
+        "select": "insight,topic",
     })
+    return data if data else []
 
 
-def get_relevant_memories(user_id: int, query: str, limit: int = 5):
-    """Ambil memory yang relevan dengan topik chat saat ini."""
-    if not SUPABASE_MEMORY_URL or not SUPABASE_HEADERS:
-        return []
-    try:
-        # Cari memory yang mengandung kata kunci dari query (simpel, bisa dikembangkan)
-        response = httpx.get(
-            SUPABASE_MEMORY_URL,
-            headers={**SUPABASE_HEADERS, "Prefer": "return=representation"},
-            params={
-                "user_id": f"eq.{user_id}",
-                "order": "importance.desc,created_at.desc",
-                "limit": str(limit),
-                "select": "insight,topic,importance",
-            },
-        )
-        return response.json() if response.status_code == 200 else []
-    except Exception as e:
-        logging.error(f"Supabase memory load error: {e}")
-        return []
-
+# ============ AI HELPERS ============
 
 def generate_persona_prompts(user_id: int, answers: list):
-    """Gunakan AI untuk menyusun persona prompt berdasarkan jawaban onboarding."""
     answers_text = "\n".join([f"Q{i+1}: {q}\nA: {a}" for i, (q, a) in enumerate(zip(ONBOARDING_QUESTIONS, answers))])
-
     try:
         response = ai_client.chat.completions.create(
             model=AI_MODEL,
             messages=[
                 {
                     "role": "system",
-                    "content": """Anda adalah engine pembuatan persona AI. Berdasarkan jawaban onboarding pengguna, tuliskan 3 system prompt (Past You, Future You, Now) dalam bahasa Indonesia. Setiap prompt harus mencerminkan gaya bicara, nada, dan perspektif yang berbeda. Output dalam format JSON dengan kunci: "past", "future", "now". Tanpa teks di luar JSON.""",
+                    "content": 'Anda engine pembuatan persona AI. Berdasarkan jawaban onboarding pengguna, tuliskan 3 system prompt (Past You, Future You, Now) dalam bahasa Indonesia. Output JSON dengan kunci "past", "future", "now". Tanpa teks di luar JSON.',
                 },
                 {"role": "user", "content": answers_text},
             ],
             temperature=0.7,
             max_tokens=800,
         )
-        result = json.loads(response.choices[0].message.content)
-        user_custom_prompts[user_id] = result
+        user_custom_prompts[user_id] = json.loads(response.choices[0].message.content)
     except Exception as e:
         logging.error(f"Generate persona error: {e}")
         user_custom_prompts[user_id] = DEFAULT_PROMPTS.copy()
 
 
-def extract_insight_from_chat(user_id: int, conversation_text: str):
-    """Ekstrak insight penting dari riwayat chat menggunakan AI, simpan ke user_memories."""
+def extract_insight_from_chat(user_id: int, conversation_text: str, bot: "None" = None):
+    """Ekstrak insight + mood + deteksi topik baru (untuk follow-up)."""
     try:
         response = ai_client.chat.completions.create(
             model=AI_MODEL,
             messages=[
                 {
                     "role": "system",
-                    "content": """Ekstrak insight penting tentang pengguna dari percakapan berikut. Fokus pada: value, ketakutan, goal, kebiasaan, emosi, dan hal-hal pribadi yang uncover dari chat. Output dalam format JSON array of objects, setiap objek punya kunci: "insight" (teks insight), "topic" (kategori singkat: value/fear/goal/habit/emotion/other), "importance" (angka 1-5). Tanpa teks di luar JSON.""",
+                    "content": 'Analisis percakapan berikut. Output JSON dengan struktur: {"insights": [{"insight": "...", "topic": "value|fear|goal|habit|emotion|other", "importance": 1-5, "mood": "senang|sedih|cemas|semangat|netral|..."}], "new_topic": {"topic": "nama topik aktivitas yang user MULAI sekarang", "follow_up_days": 7-14} atau null}. new_topic diisi HANYA jika user menyebut mulai suatu aktivitas/proyek/target baru. Tanpa teks di luar JSON.',
                 },
                 {"role": "user", "content": conversation_text},
             ],
             temperature=0.5,
             max_tokens=400,
         )
-        insights = json.loads(response.choices[0].message.content)
-        for item in insights:
-            save_memory(user_id, item.get("insight", ""), topic=item.get("topic", "other"), importance=item.get("importance", 1))
+        result = json.loads(response.choices[0].message.content)
+
+        for item in result.get("insights", []):
+            save_memory(user_id, item.get("insight", ""), topic=item.get("topic", "other"),
+                        importance=item.get("importance", 1), mood=item.get("mood"))
+
+        # Deteksi topik baru → buat follow-up
+        new_topic = result.get("new_topic")
+        if new_topic and new_topic.get("topic"):
+            days = int(new_topic.get("follow_up_days", 10))
+            schedule_follow_up(user_id, new_topic["topic"], days)
     except Exception as e:
         logging.error(f"Insight extraction error: {e}")
 
+
+# ============ SCHEDULER ============
+
+def schedule_follow_up(user_id: int, topic: str, days: int):
+    scheduled_at = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+    supabase_post(SUPABASE_FOLLOWUP_URL, {
+        "user_id": user_id,
+        "topic": topic,
+        "scheduled_at": scheduled_at,
+        "status": "pending",
+    })
+    logging.info(f"Follow-up dijadwalkan: '{topic}' dalam {days} hari")
+
+
+def save_capsule(user_id: int, message: str, open_at: datetime):
+    supabase_post(SUPABASE_CAPSULE_URL, {
+        "user_id": user_id,
+        "message": message,
+        "open_at": open_at.isoformat(),
+        "status": "locked",
+    })
+
+
+def get_due_follow_ups():
+    """Ambil follow-up yang jatuh tempo (status pending, scheduled_at <= sekarang)."""
+    now = datetime.now(timezone.utc).isoformat()
+    return supabase_get(SUPABASE_FOLLOWUP_URL, {
+        "status": "eq.pending",
+        "scheduled_at": f"lte.{now}",
+        "select": "id,user_id,topic,scheduled_at",
+        "limit": "10",
+    })
+
+
+def get_due_capsules():
+    now = datetime.now(timezone.utc).isoformat()
+    return supabase_get(SUPABASE_CAPSULE_URL, {
+        "status": "eq.locked",
+        "open_at": f"lte.{now}",
+        "select": "id,user_id,message,open_at",
+        "limit": "10",
+    })
+
+
+def get_random_checkin_message(bot, user_id: int):
+    """Check-in umum: sapaan random dari persona yang aktif."""
+    persona = get_persona(user_id)
+    greetings = {
+        "past": ["eh, lama gak ketemu. lagi sibuk ya? cerita dong", "halo! inget gak sama aku? hehe", "hei, gimana harimu? dulu aku suka banget ngobrol sama kamu"],
+        "future": ["hei, ada waktu sebentar? aku mau tanya kabarmu", "halo. gimana perjalananmu hari ini?", "salam dari masa depan. bagaimana langkahmu minggu ini?"],
+        "now": ["hei, gimana harimu?", "halo! ada cerita apa hari ini?", "halo, iseng nanyain kabar aja. gimana gitu?"],
+    }
+    return random.choice(greetings.get(persona, greetings["now"]))
+
+
+async def scheduler_loop(app):
+    """Loop background: cek tiap menit follow-up & capsule yang jatuh tempo, plus check-in random."""
+    while True:
+        try:
+            # 1. Follow-up spesifik
+            for fu in get_due_follow_ups():
+                user_id = fu["user_id"]
+                topic = fu["topic"]
+                persona = get_persona(user_id)
+                prompt = get_prompt(user_id, persona)
+                try:
+                    response = ai_client.chat.completions.create(
+                        model=AI_MODEL,
+                        messages=[
+                            {"role": "system", "content": prompt},
+                            {"role": "user", "content": f"Kirim pesan singkat (maks 2 kalimat) menanyakan progress '{topic}' yang pernah dibicarakan 1-2 minggu lalu. Jangan bertele-tele."},
+                        ],
+                        temperature=0.8,
+                        max_tokens=120,
+                    )
+                    msg = response.choices[0].message.content
+                    await app.bot.send_message(chat_id=user_id, text=msg)
+                except Exception as e:
+                    logging.error(f"Follow-up send error: {e}")
+                supabase_patch(SUPABASE_FOLLOWUP_URL, {"id": f"eq.{fu['id']}"}, {"status": "sent"})
+
+            # 2. Time capsule
+            for cap in get_due_capsules():
+                user_id = cap["user_id"]
+                try:
+                    await app.bot.send_message(
+                        chat_id=user_id,
+                        text=f"⏰ Time capsule terbuka!\n\n{cap['message']}",
+                    )
+                except Exception as e:
+                    logging.error(f"Capsule send error: {e}")
+                supabase_patch(SUPABASE_CAPSULE_URL, {"id": f"eq.{cap['id']}"}, {"status": "opened"})
+
+            # 3. Check-in umum random (peluang kecil tiap menit di jam 19-22 UTC+7)
+            jakarta_now = datetime.now(timezone(timedelta(hours=7)))
+            if CHECKIN_HOURS[0] <= jakarta_now.hour < CHECKIN_HOURS[1] and random.random() < 0.005:
+                # Cek user yang pernah chat (ada di chat_history)
+                known = supabase_get(SUPABASE_CHAT_URL, {"select": "user_id", "limit": "50"})
+                user_ids = list({row["user_id"] for row in known})
+                if user_ids:
+                    user_id = random.choice(user_ids)
+                    try:
+                        await app.bot.send_message(chat_id=user_id, text=get_random_checkin_message(None, user_id))
+                    except Exception as e:
+                        logging.error(f"Check-in send error: {e}")
+
+        except Exception as e:
+            logging.error(f"Scheduler loop error: {e}")
+
+        await asyncio.sleep(60)
+
+
+# ============ TELEGRAM HANDLERS ============
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -208,8 +328,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/past — ngobrol dengan versi diri 10 tahun lalu\n"
         "/future — ngobrol dengan versi diri 10 tahun depan\n"
         "/now — asisten AI pribadi (default)\n\n"
-        "/onboard — mulai wawancara refleksi diri (agar saya mengenal Anda lebih dalam)\n\n"
-        "Kirimkan pesan apa saja untuk mulai ngobrol."
+        "/onboard — mulai wawancara refleksi diri\n"
+        "/capsule [pesan] [tanggal YYYY-MM-DD] — simpan pesan terkunci sampai tanggal itu\n"
+        "   contoh: /capsule inget ya, 2027-01-01\n\n"
+        "Kirimkan pesan atau foto untuk mulai ngobrol."
     )
 
 
@@ -236,16 +358,34 @@ async def onboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_onboarding[user_id] = {"step": 0, "answers": []}
     await update.message.reply_text(
         "📋 Mulai onboarding refleksi diri.\n"
-        "Saya akan tanya 6 pertanyaan. Jawab sesuai hati, boleh panjang atau singkat.\n\n"
+        "Saya akan tanya 6 pertanyaan. Jawab sesuai hati.\n\n"
         f"Pertanyaan 1/6:\n{ONBOARDING_QUESTIONS[0]}"
     )
+
+
+async def capsule(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if len(context.args) < 2:
+        await update.message.reply_text(
+            "Format: /capsule [pesan] [tanggal YYYY-MM-DD]\n"
+            "Contoh: /capsule semoga aku udah lulus ya, 2027-06-01"
+        )
+        return
+    date_str = context.args[-1]
+    message = " ".join(context.args[:-1])
+    try:
+        open_at = datetime.strptime(date_str, "%Y-%m-%d").replace(hour=9, minute=0, tzinfo=timezone(timedelta(hours=7)))
+    except ValueError:
+        await update.message.reply_text("Format tanggal salah. Pakai YYYY-MM-DD, contoh: 2027-01-01")
+        return
+    save_capsule(user_id, message, open_at)
+    await update.message.reply_text(f"🔒 Time capsule disimpan! Akan terbuka otomatis pada {date_str} jam 09:00.")
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_text = update.message.text
 
-    # Jika user tengah onboarding, tangani jawaban onboarding
     if user_id in user_onboarding:
         state = user_onboarding[user_id]
         step = state["step"]
@@ -257,31 +397,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         step += 1
         if step < len(ONBOARDING_QUESTIONS):
             state["step"] = step
-            await update.message.reply_text(
-                f"Pertanyaan {step+1}/6:\n{ONBOARDING_QUESTIONS[step]}"
-            )
+            await update.message.reply_text(f"Pertanyaan {step+1}/6:\n{ONBOARDING_QUESTIONS[step]}")
         else:
             del user_onboarding[user_id]
             generate_persona_prompts(user_id, answers)
             save_message(user_id, "system", "Onboarding selesai. Persona telah disesuaikan.")
             await update.message.reply_text(
                 "✅ Onboarding selesai! Terima kasih telah berbagi tentang diri Anda.\n"
-                "Saya telah menyesuaikan persona Past You dan Future You berdasarkan jawaban Anda.\n"
-                "Coba gunakan /past atau /future untuk ngobrol dengan versi diri yang baru."
+                "Persona Past You dan Future You sudah disesuaikan.\n"
+                "Coba /past atau /future untuk ngobrol dengan versi diri yang baru."
             )
         return
 
     persona = get_persona(user_id)
     save_message(user_id, "user", user_text)
 
-    # Ambil history chat terbaru
     history = get_recent_history(user_id, limit=10)
-
-    # Ambil memory relevan dari user_memories
-    memories = get_relevant_memories(user_id, query=user_text, limit=5)
+    memories = get_top_memories(user_id, limit=5)
     memories_text = "\n".join([f"- {m.get('insight', '')}" for m in memories]) if memories else ""
 
-    # Bangun messages untuk AI: system prompt + memory + history + pesan baru
     messages = [{"role": "system", "content": get_prompt(user_id, persona)}]
     if memories_text:
         messages.append({"role": "system", "content": f"Catatan penting tentang pengguna (ingat hal ini):\n{memories_text}"})
@@ -298,26 +432,74 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ai_reply = response.choices[0].message.content
 
         save_message(user_id, "assistant", ai_reply)
-
-        # Kirim balasan DULU ke user (jangan ditunda)
         await update.message.reply_text(ai_reply)
 
-        # Ekstraksi insight di background, tidak menunda balasan
-        conversation_for_insight = "\n".join([f"{e['role']}: {e['content']}" for e in history] + [f"user: {user_text}", f"assistant: {ai_reply}"])
+        conversation_for_insight = "\n".join(
+            [f"{e['role']}: {e['content']}" for e in history] + [f"user: {user_text}", f"assistant: {ai_reply}"]
+        )
         asyncio.create_task(asyncio.to_thread(extract_insight_from_chat, user_id, conversation_for_insight))
     except Exception as e:
         logging.error(f"AI error: {e}")
         await update.message.reply_text("Maaf, terjadi gangguan saat menghubungi AI. Coba lagi nanti.")
 
 
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Vision: baca foto (jurnal, struk, dll) → jawab + ekstrak insight."""
+    user_id = update.effective_user.id
+    persona = get_persona(user_id)
+    caption = update.message.caption or ""
+
+    try:
+        await update.message.reply_text("📸 Membaca foto...")
+        photo = update.message.photo[-1]  # resolusi tertinggi
+        file = await context.bot.get_file(photo.file_id)
+        photo_bytes = await file.download_as_bytearray()
+
+        import base64
+        b64 = base64.b64encode(photo_bytes).decode()
+
+        response = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[
+                {"role": "system", "content": get_prompt(user_id, persona) + "\nAnda bisa membaca foto. Jelaskan isi foto dan kaitkan dengan konteks percakapan."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": caption or "Ini fotonya, tolong baca dan ceritakan apa yang kamu lihat."},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                },
+            ],
+            temperature=0.7,
+            max_tokens=500,
+        )
+        ai_reply = response.choices[0].message.content
+        save_message(user_id, "user", f"[foto] {caption or '(tanpa caption)'}")
+        save_message(user_id, "assistant", ai_reply)
+        await update.message.reply_text(ai_reply)
+
+        conversation_for_insight = f"user: [mengirim foto, caption: {caption}]\nassistant: {ai_reply}"
+        asyncio.create_task(asyncio.to_thread(extract_insight_from_chat, user_id, conversation_for_insight))
+    except Exception as e:
+        logging.error(f"Photo error: {e}")
+        await update.message.reply_text("Maaf, gagal membaca fotonya. Coba lagi ya.")
+
+
+async def post_init(app):
+    """Jalankan scheduler loop sebagai task background saat bot start."""
+    asyncio.create_task(scheduler_loop(app))
+
+
 def main():
-    app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("past", set_past))
     app.add_handler(CommandHandler("future", set_future))
     app.add_handler(CommandHandler("now", set_now))
     app.add_handler(CommandHandler("onboard", onboard))
+    app.add_handler(CommandHandler("capsule", capsule))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     print("Bot sedang berjalan... Tekan Ctrl+C untuk berhenti.")
