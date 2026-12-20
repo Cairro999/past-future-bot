@@ -1,6 +1,7 @@
 import os
 import logging
 import json
+import asyncio
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, CommandHandler, filters
@@ -298,11 +299,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         save_message(user_id, "assistant", ai_reply)
 
-        # Ekstrak insight dari obrolan ini (di background, tidak menunda balasan)
-        conversation_for_insight = "\n".join([f"{e['role']}: {e['content']}" for e in history] + [f"user: {user_text}", f"assistant: {ai_reply}"])
-        extract_insight_from_chat(user_id, conversation_for_insight)
-
+        # Kirim balasan DULU ke user (jangan ditunda)
         await update.message.reply_text(ai_reply)
+
+        # Ekstraksi insight di background, tidak menunda balasan
+        conversation_for_insight = "\n".join([f"{e['role']}: {e['content']}" for e in history] + [f"user: {user_text}", f"assistant: {ai_reply}"])
+        asyncio.create_task(asyncio.to_thread(extract_insight_from_chat, user_id, conversation_for_insight))
     except Exception as e:
         logging.error(f"AI error: {e}")
         await update.message.reply_text("Maaf, terjadi gangguan saat menghubungi AI. Coba lagi nanti.")
