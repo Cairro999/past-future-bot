@@ -75,11 +75,12 @@ Kamu menemani, dengerin, dan kenal pengguna makin lama makin dalam.""" + WARM_RU
 }
 
 user_persona = {}
-user_onboarding = {}        # user_id -> {"step": int, "answers": list, "done": bool}
+user_onboarding = {}        # user_id -> {"step": int, "answers": list, "questions": list, "done": bool}
 user_custom_prompts = {}
+checkin_state = {}          # user_id -> {"last_sent": date, "sched_time": datetime, "sched_date": date}
 
-# Waktu check-in umum: jam 19-22 WIB
-CHECKIN_HOURS = (19, 22)
+# Waktu check-in: SETIAP malam jam 18-22 WIB (jam kirim acak dalam rentang itu)
+CHECKIN_HOURS = (18, 22)
 
 
 def get_persona(user_id: int) -> str:
@@ -137,8 +138,19 @@ def get_recent_history(user_id: int, limit: int = 10):
     return list(reversed(data)) if data else []
 
 
-def save_onboarding_answer(user_id: int, question_id: str, answer: str):
-    supabase_post(SUPABASE_ONBOARD_URL, {"user_id": user_id, "question_id": question_id, "answer": answer})
+def save_onboarding_answer(user_id: int, question: str, answer: str):
+    # question_id menyimpan teks pertanyaan lengkap -> dipakai agar onboarding berikutnya tidak mengulang
+    supabase_post(SUPABASE_ONBOARD_URL, {"user_id": user_id, "question_id": question[:500], "answer": answer})
+
+
+def get_asked_questions(user_id: int):
+    """Ambil semua pertanyaan onboarding yang pernah ditanya (lintas sesi)."""
+    data = supabase_get(SUPABASE_ONBOARD_URL, {
+        "user_id": f"eq.{user_id}",
+        "select": "question_id",
+        "limit": "200",
+    })
+    return [row["question_id"] for row in data] if data else []
 
 
 def save_memory(user_id: int, insight: str, topic: str = None, importance: int = 1, mood: str = None):
@@ -162,12 +174,16 @@ def get_top_memories(user_id: int, limit: int = 5):
 
 def generate_next_onboarding_question(user_id: int, qa_pairs: list, step: int):
     """AI generate pertanyaan berikutnya. qa_pairs = list of (pertanyaan, jawaban)."""
+    # Pertanyaan yang SUDAH pernah ditanya: dari sesi sebelumnya (DB) + sesi ini
+    asked_before = get_asked_questions(user_id)
+    asked_now = [q for q, _ in qa_pairs]
+    all_asked = asked_before + asked_now
+    daftar_ditanya = "\n".join([f"- {q}" for q in all_asked]) if all_asked else "- (belum ada)"
+
     if qa_pairs:
         riwayat = "\n".join([f"Q{i+1}: {q}\nJawaban: {a}" for i, (q, a) in enumerate(qa_pairs)])
-        sudah_ditanya = "\n".join([f"- {q}" for q, _ in qa_pairs])
     else:
-        riwayat = "(belum ada)"
-        sudah_ditanya = "- (belum ada)"
+        riwayat = "(belum ada di sesi ini)"
     try:
         response = ai_client.chat.completions.create(
             model=AI_MODEL,
@@ -175,18 +191,18 @@ def generate_next_onboarding_question(user_id: int, qa_pairs: list, step: int):
                 {
                     "role": "system",
                     "content": f"""Anda membuat wawancara refleksi diri untuk bot "Past You / Future You".
-Riwayat wawancara:
+Riwayat wawancara sesi ini:
 {riwayat}
 
-Pertanyaan yang SUDAH pernah ditanyakan (DILARANG mengulang atau membuat variasi yang mirip):
-{sudah_ditanya}
+Semua pertanyaan yang SUDAH PERNAH ditanyakan (termasuk dari onboarding sebelumnya). DILARANG mengulang, memparafrase, atau membuat variasi yang mirip:
+{daftar_ditanya}
 
-Buat SATU pertanyaan berikutnya yang dalam, reflektif, dan nyambung dengan jawaban user. Topik: value, ketakutan, goal, kebiasaan, identitas, atau kenangan masa kecil.
+Buat SATU pertanyaan BARU yang benar-benar berbeda, dalam, dan reflektif. Topik bebas seputar kehidupan user: value, ketakutan, goal, kebiasaan, identitas, kenangan, hubungan, rasa penasaran, penyesalan, mimpi kecil, hal yang bikin senang, dll.
 Output HANYA teks pertanyaan (tanpa nomor, tanpa intro, tanpa JSON). Maksimal 1 kalimat.""",
                 },
                 {"role": "user", "content": f"Pertanyaan ke-{step+1}. Buat pertanyaan BARU yang belum pernah ditanya."},
             ],
-            temperature=0.9,
+            temperature=1.0,
             max_tokens=150,
         )
         return response.choices[0].message.content.strip()
@@ -273,6 +289,41 @@ def get_random_checkin_message(user_id: int):
     return random.choice(greetings.get(persona, greetings["now"]))
 
 
+def generate_daily_checkin(user_id: int):
+    """Pesan check-in harian dari AI: hangat, bisa nyambung ke topik terakhir user."""
+    persona = get_persona(user_id)
+    prompt = get_prompt(user_id, persona)
+    memories = get_top_memories(user_id, limit=3)
+    mem_text = "\n".join([f"- {m.get('insight', '')}" for m in memories]) if memories else "(belum ada catatan)"
+    try:
+        response = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": prompt + """
+
+Ini pesan CHECK-IN HARIAN: kamu nyapa duluan sebagai teman yang peduli.
+Buat pesan singkat (1-3 kalimat) yang terasa HIDUP dan hangat. Boleh:
+- nyambung dengan hal yang user ceritakan belakangan (tanya kabar/kemajuannya)
+- sapaan random yang hangat atau candaan ringan
+- ajakan cerita ("cerita dong hari ini gimana")
+Jangan formal, jangan kayak notifikasi bot, jangan pakai bullet."""
+                },
+                {
+                    "role": "user",
+                    "content": f"Catatan terbaru tentang user:\n{mem_text}\n\nBuat pesan check-in malam ini.",
+                },
+            ],
+            temperature=0.9,
+            max_tokens=120,
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as e:
+        logging.error(f"Daily checkin generate error: {e}")
+        return get_random_checkin_message(user_id)
+
+
 async def scheduler_loop(app):
     while True:
         try:
@@ -310,17 +361,31 @@ async def scheduler_loop(app):
                     logging.error(f"Capsule send error: {e}")
                 supabase_patch(SUPABASE_CAPSULE_URL, {"id": f"eq.{cap['id']}"}, {"status": "opened"})
 
-            # 3. Check-in umum random (peluang kecil tiap menit di jam 19-22 WIB)
+            # 3. Check-in harian: SETIAP malam, jam acak dalam rentang 18-22 WIB
             jakarta_now = datetime.now(timezone(timedelta(hours=7)))
-            if CHECKIN_HOURS[0] <= jakarta_now.hour < CHECKIN_HOURS[1] and random.random() < 0.005:
+            today = jakarta_now.date()
+            if CHECKIN_HOURS[0] <= jakarta_now.hour < CHECKIN_HOURS[1]:
                 known = supabase_get(SUPABASE_CHAT_URL, {"select": "user_id", "limit": "50"})
                 user_ids = list({row["user_id"] for row in known})
-                if user_ids:
-                    user_id = random.choice(user_ids)
-                    try:
-                        await app.bot.send_message(chat_id=user_id, text=get_random_checkin_message(user_id))
-                    except Exception as e:
-                        logging.error(f"Check-in send error: {e}")
+                for user_id in user_ids:
+                    state = checkin_state.setdefault(user_id, {})
+                    if state.get("last_sent") == today:
+                        continue  # hari ini sudah kirim
+                    # Tentukan jam acak untuk hari ini (sekali per hari)
+                    if state.get("sched_date") != today:
+                        rand_minutes = random.randint(0, (CHECKIN_HOURS[1] - CHECKIN_HOURS[0]) * 60 - 1)
+                        state["sched_time"] = jakarta_now.replace(
+                            hour=CHECKIN_HOURS[0], minute=0, second=0, microsecond=0
+                        ) + timedelta(minutes=rand_minutes)
+                        state["sched_date"] = today
+                    # Kirim jika waktunya sudah tiba
+                    if jakarta_now >= state["sched_time"]:
+                        try:
+                            msg = generate_daily_checkin(user_id)
+                            await app.bot.send_message(chat_id=user_id, text=msg)
+                            state["last_sent"] = today
+                        except Exception as e:
+                            logging.error(f"Check-in send error: {e}")
 
         except Exception as e:
             logging.error(f"Scheduler loop error: {e}")
@@ -409,7 +474,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         q_index = len(answers)
         current_q = questions[q_index] if q_index < len(questions) else "(pertanyaan hilang)"
         answers.append(user_text)
-        save_onboarding_answer(user_id, f"q{len(answers)}", user_text)
+        save_onboarding_answer(user_id, current_q, user_text)
         save_memory(user_id, f"{current_q} -> {user_text}", topic="onboarding", importance=3)
 
         qa_pairs = list(zip(questions, answers))
@@ -485,7 +550,7 @@ Jika ada insight baru, sisipkan pada baris terakhir balasan Anda dengan format:
 [INSIGHT: insight teks | topik: kategori | penting: 1-5 | mood: mood pengguna]
 
 Jika user menyebut MULAI aktivitas/proyek/target baru (contoh: "gue mulai belajar gitar"), tambahkan jadwal follow-up:
-[INSIGHT: ... | jeda: N] di mana N = jumlah hari 2-14 sesuai besarnya target (kecil=2-4, sedang=5-9, besar=10-14).
+[INSIGHT: ... | jeda: N] di mana N = 2 atau 3 (maksimal 3 hari).
 
 Jika tidak ada insight baru, jangan tambahkan apa pun."""
 
@@ -531,7 +596,7 @@ Jika tidak ada insight baru, jangan tambahkan apa pun."""
                 jeda_raw = fields.get("jeda", "").strip()
                 if jeda_raw:
                     try:
-                        jeda_days = max(2, min(14, int(jeda_raw)))
+                        jeda_days = max(2, min(3, int(jeda_raw)))
                         topic = insight_text[:80]
                         schedule_follow_up(user_id, topic, jeda_days)
                     except ValueError:
