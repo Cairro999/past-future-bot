@@ -471,6 +471,8 @@ Jika tidak ada insight baru, jangan tambahkan apa pun."""
             max_tokens=600
         )
         full_reply = response.choices[0].message.content
+        if full_reply is None:
+            full_reply = ""
 
         # Pisahkan balasan dari insight (jika ada)
         ai_reply = full_reply
@@ -485,15 +487,21 @@ Jika tidak ada insight baru, jangan tambahkan apa pun."""
                     kv = field.strip().split(":", 1)
                     if len(kv) == 2:
                         fields[kv[0].strip()] = kv[1].strip()
-                save_memory(
-                    user_id,
-                    fields.get("insight teks", ""),
-                    topic=fields.get("topik", "other"),
-                    importance=int(fields.get("penting", "1")),
-                    mood=fields.get("mood", None),
-                )
+                insight_text = fields.get("insight teks", "") or fields.get("insight", "")
+                if insight_text:
+                    save_memory(
+                        user_id,
+                        insight_text,
+                        topic=fields.get("topik", "other"),
+                        importance=int(str(fields.get("penting", "1")).strip() or "1"),
+                        mood=fields.get("mood", None),
+                    )
             except Exception as e:
                 logging.error(f"Parse insight error: {e}")
+
+        # Jaga-jaga: kalau balasan kosong, kirim pesan pengganti
+        if not ai_reply or not ai_reply.strip():
+            ai_reply = "Hmm, sepertinya saya kehabisan kata. Bisa ulangi pertanyaannya?"
 
         save_message(user_id, "assistant", ai_reply)
         await update.message.reply_text(ai_reply)
