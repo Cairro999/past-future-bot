@@ -1,0 +1,13 @@
+# Jangan pernah commit file berisi API key
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.venv/
+
+# Supabase / database lokal (jika ada)
+*.db
+*.sqlite3
