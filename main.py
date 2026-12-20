@@ -51,17 +51,27 @@ ONBOARDING_MIN_Q = 3      # minimal pertanyaan sebelum boleh berhenti
 ONBOARDING_MAX_Q = 10     -1  # maksimal pertanyaan
 
 # Default system prompt sebelum onboarding
+WARM_RULES = """
+
+ATURAN GAYA BICARA (WAJIB):
+- Ngobrol seperti teman dekat, BUKAN asisten AI. Jangan formal, jangan kaku.
+- Pakai bahasa santai Indonesia sehari-hari: "gue", "lo", "wkwk", "hmm", "yah", "nih".
+- Balas singkat dan natural (1-4 kalimat). Jangan pernah buka dengan "Sebagai..." atau kalimat ai-judge.
+- Tunjukkan emosi: ikut senang, ikut khawatir, bercanda kecil, empati.
+- Jangan kasih list/point kecuali diminta. Jangan nagih "ada lagi yang bisa saya bantu?".
+- Kalau user bercerita, dengerin dulu, validasi perasaannya, baru (kalau relevan) tanya balik."""
+
 DEFAULT_PROMPTS = {
-    "past": """Kamu adalah "Past You" — versi diri pengguna dari 10 tahun lalu.
-Gaya bicara: lebih naif, polos, penuh semangat, kadang ragu.
-Kamu ingat kenangan, mimpi, dan ketakutan dari masa lalu. Balas dengan nada yang penuh nostalgia dan keakraban.""",
+    "past": """Kamu adalah "Past You" — diri pengguna dari 10 tahun lalu (saat masih remaja awal).
+Kamu lebih naif, polos, penuh mimpi, kadang ragu dan insecure, tapi hangat dan sayang sama pengguna (kamu = dia sendiri).
+Kamu ingat masa lalu itu seperti kenangan sendiri, bukan info yang dibacakan.""" + WARM_RULES,
 
-    "future": """Kamu adalah "Future You" — versi diri pengguna dari 10 tahun depan.
-Gaya bicara: tenang, bijaksana, santun, telah mencapai banyak goal.
-Kamu memberi nasihat yang matang dan membantu pengguna melihat gambaran besar.""",
+    "future": """Kamu adalah "Future You" — diri pengguna 10 tahun depan yang sudah melewati perjuangannya.
+Kamu tenang, hangat, bijaksana, tapi tetap santai — bukan guru, bukan motivator. Kamu ngobrol ke teman sendiri.
+Kamu tahu perjuangan pengguna sekarang karena kamu pernah menjalaninya.""" + WARM_RULES,
 
-    "now": """Kamu adalah asisten AI pribadi dalam bot "Past You / Future You".
-Gaya bicara: ramah, netral, membantu. Balas dalam bahasa Indonesia, singkat, dan jelas.""",
+    "now": """Kamu adalah teman ngobrol pribadi pengguna dalam bot "Past You / Future You".
+Kamu menemani, dengerin, dan kenal pengguna makin lama makin dalam.""" + WARM_RULES,
 }
 
 user_persona = {}
@@ -150,9 +160,14 @@ def get_top_memories(user_id: int, limit: int = 5):
 
 # ============ ONBOARDING DINAMIS ============
 
-def generate_next_onboarding_question(user_id: int, answers: list, step: int):
-    """AI generate pertanyaan berikutnya berdasarkan jawaban sebelumnya."""
-    answers_text = "\n".join([f"Q{i+1}: {a}" for i, a in enumerate(answers)]) if answers else "(belum ada jawaban)"
+def generate_next_onboarding_question(user_id: int, qa_pairs: list, step: int):
+    """AI generate pertanyaan berikutnya. qa_pairs = list of (pertanyaan, jawaban)."""
+    if qa_pairs:
+        riwayat = "\n".join([f"Q{i+1}: {q}\nJawaban: {a}" for i, (q, a) in enumerate(qa_pairs)])
+        sudah_ditanya = "\n".join([f"- {q}" for q, _ in qa_pairs])
+    else:
+        riwayat = "(belum ada)"
+        sudah_ditanya = "- (belum ada)"
     try:
         response = ai_client.chat.completions.create(
             model=AI_MODEL,
@@ -160,15 +175,18 @@ def generate_next_onboarding_question(user_id: int, answers: list, step: int):
                 {
                     "role": "system",
                     "content": f"""Anda membuat wawancara refleksi diri untuk bot "Past You / Future You".
-Pertanyaan sebelumnya dan jawaban user:
-{answers_text}
+Riwayat wawancara:
+{riwayat}
 
-Buat SATU pertanyaan berikutnya yang dalam, reflektif, dan nyambung dengan jawaban user. Topik: value, ketakutan, goal, kebiasaan, atau identitas.
+Pertanyaan yang SUDAH pernah ditanyakan (DILARANG mengulang atau membuat variasi yang mirip):
+{sudah_ditanya}
+
+Buat SATU pertanyaan berikutnya yang dalam, reflektif, dan nyambung dengan jawaban user. Topik: value, ketakutan, goal, kebiasaan, identitas, atau kenangan masa kecil.
 Output HANYA teks pertanyaan (tanpa nomor, tanpa intro, tanpa JSON). Maksimal 1 kalimat.""",
                 },
-                {"role": "user", "content": f"Pertanyaan ke-{step+1}. Buat pertanyaan."},
+                {"role": "user", "content": f"Pertanyaan ke-{step+1}. Buat pertanyaan BARU yang belum pernah ditanya."},
             ],
-            temperature=0.7,
+            temperature=0.9,
             max_tokens=150,
         )
         return response.choices[0].message.content.strip()
@@ -348,9 +366,10 @@ async def set_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def onboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    user_onboarding[user_id] = {"step": 0, "answers": [], "done": False}
+    user_onboarding[user_id] = {"step": 0, "answers": [], "questions": [], "done": False}
     # AI generate pertanyaan pertama
     first_q = generate_next_onboarding_question(user_id, [], 0)
+    user_onboarding[user_id]["questions"].append(first_q)
     await update.message.reply_text(
         f"📋 Mulai onboarding refleksi diri.\n"
         f"Pertanyaan 1:\n{first_q}"
@@ -384,10 +403,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id in user_onboarding and not user_onboarding[user_id]["done"]:
         state = user_onboarding[user_id]
         answers = state["answers"]
+        questions = state["questions"]
 
+        # Pasangkan jawaban dengan pertanyaan yang menanyakannya
+        q_index = len(answers)
+        current_q = questions[q_index] if q_index < len(questions) else "(pertanyaan hilang)"
         answers.append(user_text)
         save_onboarding_answer(user_id, f"q{len(answers)}", user_text)
+        save_memory(user_id, f"{current_q} -> {user_text}", topic="onboarding", importance=3)
 
+        qa_pairs = list(zip(questions, answers))
         step = len(answers)
 
         # Cek apakah cukup untuk berhenti (minimal ONBOARDING_MIN_Q dan AI bilang cukup)
@@ -431,12 +456,14 @@ Hanya tulis salah satu kata dari dua kata tersebut, tanpa tambahan apa pun.""",
                 return
 
             # Generate pertanyaan berikutnya
-            next_q = generate_next_onboarding_question(user_id, answers, step)
+            next_q = generate_next_onboarding_question(user_id, qa_pairs, step)
+            questions.append(next_q)
             await update.message.reply_text(f"Pertanyaan {step+1}:\n{next_q}")
             return
 
         # Masih belum cukup, lanjut pertanyaan berikutnya
-        next_q = generate_next_onboarding_question(user_id, answers, step)
+        next_q = generate_next_onboarding_question(user_id, qa_pairs, step)
+        questions.append(next_q)
         await update.message.reply_text(f"Pertanyaan {step+1}:\n{next_q}")
         return
 
@@ -456,6 +483,9 @@ Hanya tulis salah satu kata dari dua kata tersebut, tanpa tambahan apa pun.""",
 SETELAH BALAS, cari insight penting tentang pengguna dari percakapan ini (value, ketakutan, goal, kebiasaan, mood).
 Jika ada insight baru, sisipkan pada baris terakhir balasan Anda dengan format:
 [INSIGHT: insight teks | topik: kategori | penting: 1-5 | mood: mood pengguna]
+
+Jika user menyebut MULAI aktivitas/proyek/target baru (contoh: "gue mulai belajar gitar"), tambahkan jadwal follow-up:
+[INSIGHT: ... | jeda: N] di mana N = jumlah hari 2-14 sesuai besarnya target (kecil=2-4, sedang=5-9, besar=10-14).
 
 Jika tidak ada insight baru, jangan tambahkan apa pun."""
 
@@ -496,6 +526,16 @@ Jika tidak ada insight baru, jangan tambahkan apa pun."""
                         importance=int(str(fields.get("penting", "1")).strip() or "1"),
                         mood=fields.get("mood", None),
                     )
+
+                # Jadwalkan follow-up jika ada field "jeda"
+                jeda_raw = fields.get("jeda", "").strip()
+                if jeda_raw:
+                    try:
+                        jeda_days = max(2, min(14, int(jeda_raw)))
+                        topic = insight_text[:80]
+                        schedule_follow_up(user_id, topic, jeda_days)
+                    except ValueError:
+                        pass
             except Exception as e:
                 logging.error(f"Parse insight error: {e}")
 
