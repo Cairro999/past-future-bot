@@ -3,6 +3,7 @@ import logging
 import json
 import asyncio
 import random
+import re
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from telegram import Update
@@ -48,7 +49,26 @@ SUPABASE_HEADERS = {
 
 # Onboarding dinamis: batasan jumlah pertanyaan
 ONBOARDING_MIN_Q = 3      # minimal pertanyaan sebelum boleh berhenti
-ONBOARDING_MAX_Q = 10     -1  # maksimal pertanyaan
+ONBOARDING_MAX_Q = 10     # maksimal pertanyaan
+
+# Seed pool pertanyaan pembuka — Q1 dipilih random dari sini jadi pasti beda tiap sesi
+ONBOARDING_SEED_POOL = [
+    "Apa satu hal yang paling menggerakkan hidup Anda saat ini?",
+    "Ceritakan momen kekecewaan yang paling Anda ingat dan apa yang Anda pelajari darinya.",
+    "Sebutkan satu kebiasaan yang Anda yakini akan mengubah hidup Anda di masa depan.",
+    "Apa yang paling Anda takuti sekarang ini?",
+    "Gimana Anda ingin dikenal oleh orang lain?",
+    "Apa satu hal yang Anda benci dari diri sendiri?",
+    "Sebutkan 3 kebiasaan harian Anda saat ini.",
+    "Apa goal besar Anda 10 tahun ke depan?",
+    "Apa nilai terpenting dalam hidup Anda?",
+    "Apa mimpi kecil yang belum terwujud dari masa kecil?",
+    "Siapa orang yang paling mempengaruhi Anda?",
+    "Apa yang membuat Anda terlihat senang hari ini?",
+    "Apa satu hal yang ingin Anda ubah dari hidup Anda sekarang?",
+    "Gimana cara Anda menghadapi stres?",
+    "Apa yang ingin Anda sampaikan kepada diri Anda 10 tahun lalu?",
+]
 
 # Default system prompt sebelum onboarding
 WARM_RULES = """
@@ -144,13 +164,16 @@ def save_onboarding_answer(user_id: int, question: str, answer: str):
 
 
 def get_asked_questions(user_id: int):
-    """Ambil semua pertanyaan onboarding yang pernah ditanya (lintas sesi)."""
+    """Ambil semua pertanyaan onboarding yang pernah ditanya (lintas sesi).
+    Filter ID lama (q1, q2, dst) dari kode sebelumnya agar tidak dianggap pertanyaan asli."""
     data = supabase_get(SUPABASE_ONBOARD_URL, {
         "user_id": f"eq.{user_id}",
         "select": "question_id",
         "limit": "200",
     })
-    return [row["question_id"] for row in data] if data else []
+    if not data:
+        return []
+    return [row["question_id"] for row in data if not re.match(r'^q\d+$', row["question_id"])]
 
 
 def save_memory(user_id: int, insight: str, topic: str = None, importance: int = 1, mood: str = None):
@@ -431,9 +454,14 @@ async def set_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def onboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    # Q1 dipilih random dari seed pool, kecuali yang sudah pernah ditanya lintas sesi
+    asked_before = get_asked_questions(user_id)
+    available = [q for q in ONBOARDING_SEED_POOL if q not in asked_before]
+    if not available:
+        available = ONBOARDING_SEED_POOL
+    first_q = random.choice(available)
+
     user_onboarding[user_id] = {"step": 0, "answers": [], "questions": [], "done": False}
-    # AI generate pertanyaan pertama
-    first_q = generate_next_onboarding_question(user_id, [], 0)
     user_onboarding[user_id]["questions"].append(first_q)
     await update.message.reply_text(
         f"📋 Mulai onboarding refleksi diri.\n"
