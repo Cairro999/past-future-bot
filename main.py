@@ -420,6 +420,7 @@ async def scheduler_loop(app):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    cancel_onboarding(user_id)
     user_persona[user_id] = "now"
     await update.message.reply_text(
         "Halo! Saya bot Past You / Future You.\n\n"
@@ -434,20 +435,31 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def cancel_onboarding(user_id: int) -> bool:
+    """Batalkan onboarding kalau masih aktif. Return True kalau ada yang dibatalkan."""
+    if user_id in user_onboarding:
+        del user_onboarding[user_id]
+        return True
+    return False
+
+
 async def set_past(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    cancel_onboarding(user_id)
     user_persona[user_id] = "past"
     await update.message.reply_text("✅ Persona diubah ke: **Past You** (diri 10 tahun lalu)")
 
 
 async def set_future(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    cancel_onboarding(user_id)
     user_persona[user_id] = "future"
     await update.message.reply_text("✅ Persona diubah ke: **Future You** (diri 10 tahun depan)")
 
 
 async def set_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    cancel_onboarding(user_id)
     user_persona[user_id] = "now"
     await update.message.reply_text("✅ Persona diubah ke: **Now** (asisten pribadi)")
 
@@ -467,6 +479,14 @@ async def onboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📋 Mulai onboarding refleksi diri.\n"
         f"Pertanyaan 1:\n{first_q}"
     )
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if cancel_onboarding(user_id):
+        await update.message.reply_text("Onboarding dibatalkan. Kita bisa mulai lagi dengan /onboard kalau mau.")
+    else:
+        await update.message.reply_text("Kamu tidak sedang onboarding.")
 
 
 async def capsule(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -719,6 +739,7 @@ def main():
     app.add_handler(CommandHandler("future", set_future))
     app.add_handler(CommandHandler("now", set_now))
     app.add_handler(CommandHandler("onboard", onboard))
+    app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CommandHandler("capsule", capsule))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
