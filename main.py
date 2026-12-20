@@ -46,15 +46,11 @@ SUPABASE_HEADERS = {
     "Prefer": "return=minimal",
 } if SUPABASE_KEY else {}
 
-ONBOARDING_QUESTIONS = [
-    "Apa nilai-nilai (value) terpenting dalam hidup Anda? (misal: kejujuran, kreativitas, keluarga, kebebasan)",
-    "Apa yang paling Anda takuti? (ketakutan terbesar saat ini)",
-    "Apa goal/impian besar Anda 10 tahun ke depan?",
-    "Sebutkan 3 kebiasaan harian Anda saat ini.",
-    "Gimana Anda ingin dikenal atau dirasa oleh orang lain?",
-    "Apa satu hal yang Anda benci dari diri sendiri, dan ingin diperbaiki?",
-]
+# Onboarding dinamis: batasan jumlah pertanyaan
+ONBOARDING_MIN_Q = 3      # minimal pertanyaan sebelum boleh berhenti
+ONBOARDING_MAX_Q = 10     -1  # maksimal pertanyaan
 
+# Default system prompt sebelum onboarding
 DEFAULT_PROMPTS = {
     "past": """Kamu adalah "Past You" — versi diri pengguna dari 10 tahun lalu.
 Gaya bicara: lebih naif, polos, penuh semangat, kadang ragu.
@@ -69,10 +65,10 @@ Gaya bicara: ramah, netral, membantu. Balas dalam bahasa Indonesia, singkat, dan
 }
 
 user_persona = {}
-user_onboarding = {}
+user_onboarding = {}        # user_id -> {"step": int, "answers": list, "done": bool}
 user_custom_prompts = {}
 
-# Waktu check-in umum: jam 19-22 WIB (jam istirahat malam), waktu Indonesia
+# Waktu check-in umum: jam 19-22 WIB
 CHECKIN_HOURS = (19, 22)
 
 
@@ -133,7 +129,6 @@ def get_recent_history(user_id: int, limit: int = 10):
 
 def save_onboarding_answer(user_id: int, question_id: str, answer: str):
     supabase_post(SUPABASE_ONBOARD_URL, {"user_id": user_id, "question_id": question_id, "answer": answer})
-    save_memory(user_id, answer, topic="onboarding", importance=3)
 
 
 def save_memory(user_id: int, insight: str, topic: str = None, importance: int = 1, mood: str = None):
@@ -153,10 +148,43 @@ def get_top_memories(user_id: int, limit: int = 5):
     return data if data else []
 
 
-# ============ AI HELPERS ============
+# ============ ONBOARDING DINAMIS ============
+
+def generate_next_onboarding_question(user_id: int, answers: list, step: int):
+    """AI generate pertanyaan berikutnya berdasarkan jawaban sebelumnya."""
+    answers_text = "\n".join([f"Q{i+1}: {a}" for i, a in enumerate(answers)]) if answers else "(belum ada jawaban)"
+    try:
+        response = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": f"""Anda membuat wawancara refleksi diri untuk bot "Past You / Future You".
+Pertanyaan sebelumnya dan jawaban user:
+{answers_text}
+
+Buat SATU pertanyaan berikutnya yang dalam, reflektif, dan nyambung dengan jawaban user. Topik: value, ketakutan, goal, kebiasaan, atau identitas.
+Output HANYA teks pertanyaan (tanpa nomor, tanpa intro, tanpa JSON). Maksimal 1 kalimat.""",
+                },
+                {"role": "user", "content": f"Pertanyaan ke-{step+1}. Buat pertanyaan."},
+            ],
+            temperature=0.7,
+            max_tokens=150,
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as e:
+        logging.error(f"Generate onboarding question error: {e}")
+        fallback_questions = [
+            "Apa satu hal yang paling menggerakkan hidup Anda saat ini?",
+            "Ceritakan momen kekecewaan yang paling Anda ingat dan apa yang Anda pelajari darinya.",
+            "Sebutkan satu kebiasaan yang Anda yakini akan mengubah hidup Anda di masa depan.",
+        ]
+        return fallback_questions[step % len(fallback_questions)]
+
 
 def generate_persona_prompts(user_id: int, answers: list):
-    answers_text = "\n".join([f"Q{i+1}: {q}\nA: {a}" for i, (q, a) in enumerate(zip(ONBOARDING_QUESTIONS, answers))])
+    """Gunakan AI untuk menyusun persona prompt berdasarkan jawaban onboarding."""
+    answers_text = "\n".join([f"Q{i+1}: {a}" for i, a in enumerate(answers)])
     try:
         response = ai_client.chat.completions.create(
             model=AI_MODEL,
@@ -176,36 +204,6 @@ def generate_persona_prompts(user_id: int, answers: list):
         user_custom_prompts[user_id] = DEFAULT_PROMPTS.copy()
 
 
-def extract_insight_from_chat(user_id: int, conversation_text: str, bot: "None" = None):
-    """Ekstrak insight + mood + deteksi topik baru (untuk follow-up)."""
-    try:
-        response = ai_client.chat.completions.create(
-            model=AI_MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": 'Analisis percakapan berikut. Output JSON dengan struktur: {"insights": [{"insight": "...", "topic": "value|fear|goal|habit|emotion|other", "importance": 1-5, "mood": "senang|sedih|cemas|semangat|netral|..."}], "new_topic": {"topic": "nama topik aktivitas yang user MULAI sekarang", "follow_up_days": 7-14} atau null}. new_topic diisi HANYA jika user menyebut mulai suatu aktivitas/proyek/target baru. Tanpa teks di luar JSON.',
-                },
-                {"role": "user", "content": conversation_text},
-            ],
-            temperature=0.5,
-            max_tokens=400,
-        )
-        result = json.loads(response.choices[0].message.content)
-
-        for item in result.get("insights", []):
-            save_memory(user_id, item.get("insight", ""), topic=item.get("topic", "other"),
-                        importance=item.get("importance", 1), mood=item.get("mood"))
-
-        # Deteksi topik baru → buat follow-up
-        new_topic = result.get("new_topic")
-        if new_topic and new_topic.get("topic"):
-            days = int(new_topic.get("follow_up_days", 10))
-            schedule_follow_up(user_id, new_topic["topic"], days)
-    except Exception as e:
-        logging.error(f"Insight extraction error: {e}")
-
-
 # ============ SCHEDULER ============
 
 def schedule_follow_up(user_id: int, topic: str, days: int):
@@ -216,7 +214,6 @@ def schedule_follow_up(user_id: int, topic: str, days: int):
         "scheduled_at": scheduled_at,
         "status": "pending",
     })
-    logging.info(f"Follow-up dijadwalkan: '{topic}' dalam {days} hari")
 
 
 def save_capsule(user_id: int, message: str, open_at: datetime):
@@ -229,7 +226,6 @@ def save_capsule(user_id: int, message: str, open_at: datetime):
 
 
 def get_due_follow_ups():
-    """Ambil follow-up yang jatuh tempo (status pending, scheduled_at <= sekarang)."""
     now = datetime.now(timezone.utc).isoformat()
     return supabase_get(SUPABASE_FOLLOWUP_URL, {
         "status": "eq.pending",
@@ -249,8 +245,7 @@ def get_due_capsules():
     })
 
 
-def get_random_checkin_message(bot, user_id: int):
-    """Check-in umum: sapaan random dari persona yang aktif."""
+def get_random_checkin_message(user_id: int):
     persona = get_persona(user_id)
     greetings = {
         "past": ["eh, lama gak ketemu. lagi sibuk ya? cerita dong", "halo! inget gak sama aku? hehe", "hei, gimana harimu? dulu aku suka banget ngobrol sama kamu"],
@@ -261,7 +256,6 @@ def get_random_checkin_message(bot, user_id: int):
 
 
 async def scheduler_loop(app):
-    """Loop background: cek tiap menit follow-up & capsule yang jatuh tempo, plus check-in random."""
     while True:
         try:
             # 1. Follow-up spesifik
@@ -298,16 +292,15 @@ async def scheduler_loop(app):
                     logging.error(f"Capsule send error: {e}")
                 supabase_patch(SUPABASE_CAPSULE_URL, {"id": f"eq.{cap['id']}"}, {"status": "opened"})
 
-            # 3. Check-in umum random (peluang kecil tiap menit di jam 19-22 UTC+7)
+            # 3. Check-in umum random (peluang kecil tiap menit di jam 19-22 WIB)
             jakarta_now = datetime.now(timezone(timedelta(hours=7)))
             if CHECKIN_HOURS[0] <= jakarta_now.hour < CHECKIN_HOURS[1] and random.random() < 0.005:
-                # Cek user yang pernah chat (ada di chat_history)
                 known = supabase_get(SUPABASE_CHAT_URL, {"select": "user_id", "limit": "50"})
                 user_ids = list({row["user_id"] for row in known})
                 if user_ids:
                     user_id = random.choice(user_ids)
                     try:
-                        await app.bot.send_message(chat_id=user_id, text=get_random_checkin_message(None, user_id))
+                        await app.bot.send_message(chat_id=user_id, text=get_random_checkin_message(user_id))
                     except Exception as e:
                         logging.error(f"Check-in send error: {e}")
 
@@ -330,7 +323,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/now — asisten AI pribadi (default)\n\n"
         "/onboard — mulai wawancara refleksi diri\n"
         "/capsule [pesan] [tanggal YYYY-MM-DD] — simpan pesan terkunci sampai tanggal itu\n"
-        "   contoh: /capsule inget ya, 2027-01-01\n\n"
+        "   contoh: /capsule semoga aku udah lulus ya, 2027-06-01\n\n"
         "Kirimkan pesan atau foto untuk mulai ngobrol."
     )
 
@@ -355,11 +348,12 @@ async def set_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def onboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    user_onboarding[user_id] = {"step": 0, "answers": []}
+    user_onboarding[user_id] = {"step": 0, "answers": [], "done": False}
+    # AI generate pertanyaan pertama
+    first_q = generate_next_onboarding_question(user_id, [], 0)
     await update.message.reply_text(
-        "📋 Mulai onboarding refleksi diri.\n"
-        "Saya akan tanya 6 pertanyaan. Jawab sesuai hati.\n\n"
-        f"Pertanyaan 1/6:\n{ONBOARDING_QUESTIONS[0]}"
+        f"📋 Mulai onboarding refleksi diri.\n"
+        f"Pertanyaan 1:\n{first_q}"
     )
 
 
@@ -386,27 +380,64 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_text = update.message.text
 
-    if user_id in user_onboarding:
+    # Jika user tengah onboarding, tangani jawaban onboarding
+    if user_id in user_onboarding and not user_onboarding[user_id]["done"]:
         state = user_onboarding[user_id]
-        step = state["step"]
         answers = state["answers"]
 
         answers.append(user_text)
-        save_onboarding_answer(user_id, f"q{step+1}", user_text)
+        save_onboarding_answer(user_id, f"q{len(answers)}", user_text)
 
-        step += 1
-        if step < len(ONBOARDING_QUESTIONS):
-            state["step"] = step
-            await update.message.reply_text(f"Pertanyaan {step+1}/6:\n{ONBOARDING_QUESTIONS[step]}")
-        else:
-            del user_onboarding[user_id]
-            generate_persona_prompts(user_id, answers)
-            save_message(user_id, "system", "Onboarding selesai. Persona telah disesuaikan.")
-            await update.message.reply_text(
-                "✅ Onboarding selesai! Terima kasih telah berbagi tentang diri Anda.\n"
-                "Persona Past You dan Future You sudah disesuaikan.\n"
-                "Coba /past atau /future untuk ngobrol dengan versi diri yang baru."
-            )
+        step = len(answers)
+
+        # Cek apakah cukup untuk berhenti (minimal ONBOARDING_MIN_Q dan AI bilang cukup)
+        if step >= ONBOARDING_MIN_Q:
+            # Tanya AI apakah cukup atau butuh pertanyaan lanjutan
+            answers_text = "\n".join([f"Q{i+1}: {a}" for i, a in enumerate(answers)])
+            try:
+                response = ai_client.chat.completions.create(
+                    model=AI_MODEL,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": f"""Anda mengevaluasi apakah onboarding refleksi diri sudah cukup.
+Jawaban user:
+{answers_text}
+
+Apakah ini cukup untuk membangun persona "Past You" dan "Future You" yang akurat?
+Jika cukup, jawab: CUKUP
+Jika butuh pertanyaan lebih lanjut, jawab: LANJUT
+Hanya tulis salah satu kata dari dua kata tersebut, tanpa tambahan apa pun.""",
+                        },
+                        {"role": "user", "content": "Cukup atau lanjut?"},
+                    ],
+                    temperature=0.3,
+                    max_tokens=20,
+                )
+                decision = response.choices[0].message.content.strip().upper()
+            except Exception as e:
+                logging.error(f"Onboarding decision error: {e}")
+                decision = "CUKUP"
+
+            if decision == "CUKUP" or step >= ONBOARDING_MAX_Q:
+                del user_onboarding[user_id]
+                generate_persona_prompts(user_id, answers)
+                save_message(user_id, "system", "Onboarding selesai. Persona telah disesuaikan.")
+                await update.message.reply_text(
+                    "✅ Onboarding selesai! Terima kasih telah berbagi tentang diri Anda.\n"
+                    "Persona Past You dan Future You sudah disesuaikan.\n"
+                    "Coba /past atau /future untuk ngobrol dengan versi diri yang baru."
+                )
+                return
+
+            # Generate pertanyaan berikutnya
+            next_q = generate_next_onboarding_question(user_id, answers, step)
+            await update.message.reply_text(f"Pertanyaan {step+1}:\n{next_q}")
+            return
+
+        # Masih belum cukup, lanjut pertanyaan berikutnya
+        next_q = generate_next_onboarding_question(user_id, answers, step)
+        await update.message.reply_text(f"Pertanyaan {step+1}:\n{next_q}")
         return
 
     persona = get_persona(user_id)
@@ -416,9 +447,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     memories = get_top_memories(user_id, limit=5)
     memories_text = "\n".join([f"- {m.get('insight', '')}" for m in memories]) if memories else ""
 
-    messages = [{"role": "system", "content": get_prompt(user_id, persona)}]
+    # Satu panggilan AI saja: balas + ekstrak insight dalam satu prompt
+    system_content = get_prompt(user_id, persona)
     if memories_text:
-        messages.append({"role": "system", "content": f"Catatan penting tentang pengguna (ingat hal ini):\n{memories_text}"})
+        system_content += f"\n\nCatatan penting tentang pengguna (ingat hal ini):\n{memories_text}"
+    system_content += """
+
+SETELAH BALAS, cari insight penting tentang pengguna dari percakapan ini (value, ketakutan, goal, kebiasaan, mood).
+Jika ada insight baru, sisipkan pada baris terakhir balasan Anda dengan format:
+[INSIGHT: insight teks | topik: kategori | penting: 1-5 | mood: mood pengguna]
+
+Jika tidak ada insight baru, jangan tambahkan apa pun."""
+
+    messages = [{"role": "system", "content": system_content}]
     for entry in history:
         messages.append({"role": entry["role"], "content": entry["content"]})
 
@@ -427,31 +468,48 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             model=AI_MODEL,
             messages=messages,
             temperature=0.7,
-            max_tokens=500
+            max_tokens=600
         )
-        ai_reply = response.choices[0].message.content
+        full_reply = response.choices[0].message.content
+
+        # Pisahkan balasan dari insight (jika ada)
+        ai_reply = full_reply
+        if "[INSIGHT:" in full_reply:
+            parts = full_reply.split("[INSIGHT:", 1)
+            ai_reply = parts[0].strip()
+            insight_part = parts[1].rstrip("]")
+            # Parse insight: insight teks | topik: kategori | penting: N | mood: X
+            try:
+                fields = {}
+                for field in insight_part.split("|"):
+                    kv = field.strip().split(":", 1)
+                    if len(kv) == 2:
+                        fields[kv[0].strip()] = kv[1].strip()
+                save_memory(
+                    user_id,
+                    fields.get("insight teks", ""),
+                    topic=fields.get("topik", "other"),
+                    importance=int(fields.get("penting", "1")),
+                    mood=fields.get("mood", None),
+                )
+            except Exception as e:
+                logging.error(f"Parse insight error: {e}")
 
         save_message(user_id, "assistant", ai_reply)
         await update.message.reply_text(ai_reply)
-
-        conversation_for_insight = "\n".join(
-            [f"{e['role']}: {e['content']}" for e in history] + [f"user: {user_text}", f"assistant: {ai_reply}"]
-        )
-        asyncio.create_task(asyncio.to_thread(extract_insight_from_chat, user_id, conversation_for_insight))
     except Exception as e:
         logging.error(f"AI error: {e}")
         await update.message.reply_text("Maaf, terjadi gangguan saat menghubungi AI. Coba lagi nanti.")
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Vision: baca foto (jurnal, struk, dll) → jawab + ekstrak insight."""
     user_id = update.effective_user.id
     persona = get_persona(user_id)
     caption = update.message.caption or ""
 
     try:
         await update.message.reply_text("📸 Membaca foto...")
-        photo = update.message.photo[-1]  # resolusi tertinggi
+        photo = update.message.photo[-1]
         file = await context.bot.get_file(photo.file_id)
         photo_bytes = await file.download_as_bytearray()
 
@@ -485,8 +543,30 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Maaf, gagal membaca fotonya. Coba lagi ya.")
 
 
+def extract_insight_from_chat(user_id: int, conversation_text: str):
+    """Ekstrak insight dari chat foto (jika diperlukan)."""
+    try:
+        response = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": 'Ekstrak insight penting tentang pengguna dari percakapan berikut. Fokus pada: value, ketakutan, goal, kebiasaan, emosi. Output dalam format JSON array of objects, setiap objek punya kunci: "insight" (teks insight), "topic" (kategori singkat: value/fear/goal/habit/emotion/other), "importance" (angka 1-5), "mood" (mood pengguna). Tanpa teks di luar JSON.',
+                },
+                {"role": "user", "content": conversation_text},
+            ],
+            temperature=0.5,
+            max_tokens=400,
+        )
+        insights = json.loads(response.choices[0].message.content)
+        for item in insights:
+            save_memory(user_id, item.get("insight", ""), topic=item.get("topic", "other"),
+                        importance=item.get("importance", 1), mood=item.get("mood"))
+    except Exception as e:
+        logging.error(f"Insight extraction error: {e}")
+
+
 async def post_init(app):
-    """Jalankan scheduler loop sebagai task background saat bot start."""
     asyncio.create_task(scheduler_loop(app))
 
 
