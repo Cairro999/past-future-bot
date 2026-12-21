@@ -1,6 +1,8 @@
 import base64
+import io
 import logging
 import random
+from collections import Counter
 from datetime import datetime, timezone, timedelta
 
 from telegram import Update
@@ -8,7 +10,11 @@ from telegram.ext import ContextTypes
 
 from .config import ai_client, AI_MODEL
 from .personas import get_persona, set_persona, get_prompt
-from .storage import save_message, get_recent_history, get_top_memories
+from .storage import (
+    save_message, get_recent_history, get_top_memories,
+    get_memories_since, search_memories, get_old_memories,
+    list_memories_with_ids, delete_memory, get_all_memories_full,
+)
 from .onboarding import (
     ONBOARDING_MIN_Q,
     ONBOARDING_MAX_Q,
@@ -108,6 +114,180 @@ async def capsule(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     save_capsule(user_id, message, open_at)
     await update.message.reply_text(f"🔒 Time capsule disimpan! Akan terbuka otomatis pada {date_str} jam 09:00.")
+
+
+# ---------- /memory ----------
+
+async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Lihat memory yang bot ingat, atau hapus: /memory del <id>"""
+    user_id = update.effective_user.id
+    args = context.args or []
+
+    if args and args[0].lower() in ("del", "hapus"):
+        if len(args) < 2 or not args[1].isdigit():
+            await update.message.reply_text("Format: /memory del <nomor-id>\nLihat id-nya lewat /memory dulu ya.")
+            return
+        memory_id = int(args[1])
+        delete_memory(user_id, memory_id)
+        await update.message.reply_text(f"🗑️ Memory #{memory_id} dihapus. Bot tidak akan ingat itu lagi.")
+        return
+
+    mems = list_memories_with_ids(user_id, limit=20)
+    if not mems:
+        await update.message.reply_text("Belum ada memory tersimpan. Chat aja dulu, insight bakal tersimpan otomatis.")
+        return
+    lines = ["🧠 Yang aku ingat tentang kamu (20 terbaru):\n"]
+    for m in mems:
+        t = (m.get("created_at") or "")[:10]
+        lines.append(f"#{m['id']} [{t}] {m.get('insight', '')}")
+    lines.append("\nHapus yang salah: /memory del <id>")
+    await update.message.reply_text("\n".join(lines))
+
+
+# ---------- /export ----------
+
+async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Kirim semua memory sebagai file teks (kepemilikan data)."""
+    user_id = update.effective_user.id
+    mems = get_all_memories_full(user_id)
+    if not mems:
+        await update.message.reply_text("Belum ada memory untuk diekspor.")
+        return
+    lines = [f"Memory Export — {datetime.now():%Y-%m-%d %H:%M} WIB", "=" * 40, ""]
+    for m in mems:
+        t = (m.get("created_at") or "")[:16].replace("T", " ")
+        mood = f" | mood: {m['mood']}" if m.get("mood") else ""
+        lines.append(f"[{t}] ({m.get('topic') or 'other'}, penting {m.get('importance', 1)}{mood})")
+        lines.append(f"  {m.get('insight', '')}")
+        lines.append("")
+    buf = io.BytesIO("\n".join(lines).encode("utf-8"))
+    filename = f"memory_export_{datetime.now():%Y%m%d_%H%M}.txt"
+    await update.message.reply_document(document=buf, filename=filename)
+    await update.message.reply_text(f"📤 {len(mems)} memory diekspor. Data ini milikmu.")
+
+
+# ---------- /story ----------
+
+async def story_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Kronologi hidup: timeline peristiwa penting dari memory."""
+    user_id = update.effective_user.id
+    mems = get_all_memories_full(user_id, limit=60)
+    if not mems:
+        await update.message.reply_text("Belum ada cerita yang bisa disusun. Chat dulu ya, biar ada bahan.")
+        return
+    catatan = "\n".join([f"- {(m.get('created_at') or '')[:10]}: {m.get('insight', '')}" for m in mems])
+    persona = get_persona(user_id)
+    try:
+        await update.message.reply_text("📖 Menyusun kronologi...")
+        response = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[
+                {"role": "system", "content": get_prompt(user_id, persona) + """
+Tugasmu: susun KRONOLOGI HIDUP user dari catatan berikut secara naratif hangat.
+Susun urut waktu, kelompokkan per babak kecil jika perlu, tunjukkan perjalanan/perubahan user.
+Gunakan bahasa teman yang akrab, bukan laporan kering. Maksimal ~15 baris."""},
+                {"role": "user", "content": f"Catatan tentang user (urut waktu):\n{catatan}\n\nSusun kronologinya."},
+            ],
+            temperature=0.7,
+            max_tokens=500,
+        )
+        await update.message.reply_text(response.choices[0].message.content.strip())
+    except Exception as e:
+        logging.error(f"Story error: {e}")
+        await update.message.reply_text("Gagal menyusun kronologi. Coba lagi ya.")
+
+
+# ---------- /contrast ----------
+
+async def contrast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Kontras otomatis: cara berpikir dulu vs sekarang untuk topik yang sama."""
+    user_id = update.effective_user.id
+    topic = " ".join(context.args or []).strip()
+    if not topic:
+        await update.message.reply_text("Format: /contrast <topik>\nContoh: /contrast karir")
+        return
+    old = search_memories(user_id, topic, limit=10)
+    if not old:
+        await update.message.reply_text(f"Belum ada catatan lama soal \"{topic}\". Chat soal itu dulu beberapa kali ya, nanti bisa dibandingkan.")
+        return
+    catatan_lama = "\n".join([f"- {(m.get('created_at') or '')[:10]}: {m.get('insight', '')}" for m in old])
+    history = get_recent_history(user_id, limit=10)
+    konteks_kini = "\n".join([f"{e['role']}: {e['content']}" for e in history])
+    persona = get_persona(user_id)
+    try:
+        await update.message.reply_text(f"⚖️ Membandingkan \"{topic}\"...")
+        response = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[
+                {"role": "system", "content": get_prompt(user_id, persona) + """
+Tugasmu: bandingkan cara berpikir/perasaan user tentang topik ini DULU vs SEKARANG.
+Tunjukkan perubahannya dengan jujur dan hangat. Kalau tidak berubah, bilang begitu juga.
+Bahasa teman akrab, maksimal ~10 baris, jangan pakai tabel."""},
+                {"role": "user", "content": f"Topik: {topic}\n\nCatatan lama:\n{catatan_lama}\n\nObrolan terkini:\n{konteks_kini}\n\nBuat perbandingannya."},
+            ],
+            temperature=0.7,
+            max_tokens=400,
+        )
+        await update.message.reply_text(response.choices[0].message.content.strip())
+    except Exception as e:
+        logging.error(f"Contrast error: {e}")
+        await update.message.reply_text("Gagal membuat perbandingan. Coba lagi ya.")
+
+
+# ---------- /recall ----------
+
+async def recall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bot bawa balik satu momen lama dan tanya kabarnya sekarang."""
+    user_id = update.effective_user.id
+    old = get_old_memories(user_id, min_days_old=7, limit=50)
+    if not old:
+        await update.message.reply_text("Belum ada momen lama yang bisa diingat. Semakin sering cerita, semakin banyak yang bisa kita hayati ulang.")
+        return
+    m = random.choice(old)
+    momen = m.get("insight", "")
+    tanggal = (m.get("created_at") or "")[:10]
+    persona = get_persona(user_id)
+    try:
+        response = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[
+                {"role": "system", "content": get_prompt(user_id, persona)},
+                {"role": "user", "content": f"Bawa balik momen ini dengan hangat dan tanya kabarnya sekarang (2-3 kalimat):\nMomen ({tanggal}): {momen}"},
+            ],
+            temperature=0.9,
+            max_tokens=150,
+        )
+        await update.message.reply_text(response.choices[0].message.content.strip())
+    except Exception as e:
+        logging.error(f"Recall error: {e}")
+        await update.message.reply_text(f"Ingat gak, sekitar {tanggal}? {momen}\n\nGimana kabarnya sekarang?")
+
+
+# ---------- /mood ----------
+
+async def mood_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ringkasan mood 30 hari terakhir."""
+    user_id = update.effective_user.id
+    mems = get_memories_since(user_id, days=30, limit=500)
+    moods = [m.get("mood") for m in mems if m.get("mood")]
+    if not moods:
+        await update.message.reply_text("Belum ada data mood. Mood terdeteksi otomatis dari chat sehari-hari.")
+        return
+    counts = Counter(moods)
+    total = len(moods)
+    terbanyak = counts.most_common(3)
+    terakhir = moods[:5]
+    lines = [f"🌤️ Mood 30 hari terakhir ({total} catatan):\n"]
+    for mood, n in terbanyak:
+        bar = "█" * max(1, round(n / total * 10))
+        lines.append(f"{mood}: {n}x {bar}")
+    lines.append("\n5 terakhir: " + ", ".join(terakhir))
+    # Deteksi pola sederhana: bandingkan 15 hari awal vs 15 hari akhir
+    setengah = total // 2
+    if setengah:
+        awal, akhir = moods[setengah:], moods[:setengah]
+        lines.append(f"\nPola: {len(awal)} catatan di 2 minggu awal, {len(akhir)} di 2 minggu terakhir.")
+    await update.message.reply_text("\n".join(lines))
 
 
 async def _handle_onboarding_reply(update: Update, user_text: str) -> bool:

@@ -1,5 +1,7 @@
 import re
 import logging
+from datetime import datetime, timedelta, timezone
+
 import httpx
 
 from .config import (
@@ -44,6 +46,15 @@ def supabase_patch(table_url: str, params: dict, payload: dict):
         httpx.patch(table_url, headers=SUPABASE_HEADERS, params=params, json=payload, timeout=15)
     except Exception as e:
         logging.error(f"Supabase patch error: {e}")
+
+
+def supabase_delete(table_url: str, params: dict):
+    if not table_url or not SUPABASE_HEADERS:
+        return
+    try:
+        httpx.delete(table_url, headers=SUPABASE_HEADERS, params=params, timeout=15)
+    except Exception as e:
+        logging.error(f"Supabase delete error: {e}")
 
 
 # ---- chat history ----
@@ -102,6 +113,70 @@ def get_top_memories(user_id: int, limit: int = 5):
         "order": "importance.desc,created_at.desc",
         "limit": str(limit),
         "select": "insight,topic",
+    })
+    return data if data else []
+
+
+def get_memories_since(user_id: int, days: int = 7, limit: int = 200):
+    """Memory dari N hari terakhir (untuk laporan mingguan / mood trend)."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    data = supabase_get(SUPABASE_MEMORY_URL, {
+        "user_id": f"eq.{user_id}",
+        "created_at": f"gte.{since}",
+        "order": "created_at.desc",
+        "limit": str(limit),
+        "select": "insight,topic,mood,importance,created_at",
+    })
+    return data if data else []
+
+
+def search_memories(user_id: int, keyword: str, limit: int = 10):
+    """Cari memory yang mengandung kata kunci (untuk kontras dulu vs sekarang)."""
+    data = supabase_get(SUPABASE_MEMORY_URL, {
+        "user_id": f"eq.{user_id}",
+        "insight": f"ilike.*{keyword}*",
+        "order": "created_at.desc",
+        "limit": str(limit),
+        "select": "insight,topic,created_at",
+    })
+    return data if data else []
+
+
+def get_old_memories(user_id: int, min_days_old: int = 7, limit: int = 50):
+    """Memory yang lebih lama dari N hari (untuk recall momen)."""
+    before = (datetime.now(timezone.utc) - timedelta(days=min_days_old)).isoformat()
+    data = supabase_get(SUPABASE_MEMORY_URL, {
+        "user_id": f"eq.{user_id}",
+        "created_at": f"lte.{before}",
+        "order": "created_at.desc",
+        "limit": str(limit),
+        "select": "insight,topic,created_at",
+    })
+    return data if data else []
+
+
+def list_memories_with_ids(user_id: int, limit: int = 20):
+    """Memory terbaru beserta id (untuk /memory dan /memory del)."""
+    data = supabase_get(SUPABASE_MEMORY_URL, {
+        "user_id": f"eq.{user_id}",
+        "order": "created_at.desc",
+        "limit": str(limit),
+        "select": "id,insight,topic,created_at",
+    })
+    return data if data else []
+
+
+def delete_memory(user_id: int, memory_id: int):
+    supabase_delete(SUPABASE_MEMORY_URL, {"id": f"eq.{memory_id}", "user_id": f"eq.{user_id}"})
+
+
+def get_all_memories_full(user_id: int, limit: int = 1000):
+    """Semua memory urut waktu (untuk /story, /export, backup)."""
+    data = supabase_get(SUPABASE_MEMORY_URL, {
+        "user_id": f"eq.{user_id}",
+        "order": "created_at.asc",
+        "limit": str(limit),
+        "select": "id,insight,topic,mood,importance,created_at",
     })
     return data if data else []
 

@@ -42,3 +42,8 @@ SUPABASE_HEADERS = {
     "Content-Type": "application/json",
     "Prefer": "return=minimal",
 } if SUPABASE_KEY else {}
+
+# Whitelist user (keamanan): isi di .env, dipisah koma, contoh: ALLOWED_USER_IDS=123456789
+# Kosong = semua user boleh (mode lama). Diisi = hanya ID itu yang dilayani bot.
+_allowed_raw = os.getenv("ALLOWED_USER_IDS", "").strip()
+ALLOWED_USER_IDS = [int(x) for x in _allowed_raw.split(",") if x.strip().isdigit()] if _allowed_raw else []

@@ -1,6 +1,8 @@
 import asyncio
+import io
 import logging
 import random
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from .config import ai_client, AI_MODEL, SUPABASE_FOLLOWUP_URL, SUPABASE_CAPSULE_URL
@@ -13,12 +15,21 @@ from .storage import (
     mark_capsule_opened,
     get_top_memories,
     get_known_user_ids,
+    get_memories_since,
+    get_all_memories_full,
 )
 
 # Waktu check-in: SETIAP malam jam 18-22 WIB (jam kirim acak dalam rentang itu)
 CHECKIN_HOURS = (18, 22)
+# Laporan mingguan: hari Minggu (weekday 6), jam 19-21 WIB
+WEEKLY_WEEKDAY = 6
+WEEKLY_HOURS = (19, 21)
 # State check-in harian di memori: user_id -> {"last_sent": date, "sched_time": datetime, "sched_date": date}
 checkin_state = {}
+weekly_state = {}
+# Monitoring: hitung error beruntun di scheduler loop
+_consecutive_errors = 0
+_error_alerted = False
 
 
 def schedule_follow_up(user_id: int, topic: str, days: int):
@@ -81,7 +92,63 @@ Jangan formal, jangan kayak notifikasi bot, jangan pakai bullet."""
         return _fallback_checkin(user_id)
 
 
+def build_memory_backup_file(user_id: int):
+    """Buat file .txt berisi seluruh memory user (backup otomatis). Return BytesIO atau None."""
+    mems = get_all_memories_full(user_id)
+    if not mems:
+        return None
+    lines = [f"Backup Memory — {datetime.now():%Y-%m-%d %H:%M} WIB", "=" * 40, ""]
+    for m in mems:
+        t = (m.get("created_at") or "")[:16].replace("T", " ")
+        mood = f" | mood: {m['mood']}" if m.get("mood") else ""
+        lines.append(f"[{t}] ({m.get('topic') or 'other'}, penting {m.get('importance', 1)}{mood})")
+        lines.append(f"  {m.get('insight', '')}")
+        lines.append("")
+    buf = io.BytesIO("\n".join(lines).encode("utf-8"))
+    buf.name = f"memory_backup_{datetime.now():%Y%m%d}.txt"
+    return buf
+
+
+def generate_weekly_report(user_id: int) -> str:
+    """Ringkasan mingguan: mood, topik sering, target yang bergerak/berhenti."""
+    persona = get_persona(user_id)
+    prompt = get_prompt(user_id, persona)
+    mems = get_memories_since(user_id, days=7, limit=200)
+    if not mems:
+        return "📊 Minggu ini belum ada catatan baru. Semoga minggu depan ada lebih banyak cerita buat dibedah ya."
+
+    moods = [m.get("mood") for m in mems if m.get("mood")]
+    topics = [m.get("topic") for m in mems if m.get("topic")]
+    mood_summary = ", ".join([f"{m} ({n}x)" for m, n in Counter(moods).most_common(3)]) if moods else "belum terdeteksi"
+    topic_summary = ", ".join([f"{t} ({n}x)" for t, n in Counter(topics).most_common(3)]) if topics else "belum ada"
+    insights_text = "\n".join([f"- {m.get('insight', '')}" for m in mems[:15]])
+
+    try:
+        response = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[
+                {"role": "system", "content": prompt + """
+
+Ini LAPORAN MINGGUAN: rangkum minggu user dengan hangat seperti teman yang perhatikan.
+Sertakan: suasana hati minggu ini, topik yang paling sering dibahas, hal yang bergerak maju,
+dan (kalau ada) hal yang terasa berhenti/mandek — sampaikan dengan peduli, bukan menghakimi.
+Maksimal ~10 baris, bahasa santai, jangan bullet jika tidak perlu."""},
+                {
+                    "role": "user",
+                    "content": f"Data minggu ini:\nJumlah catatan: {len(mems)}\nMood: {mood_summary}\nTopik: {topic_summary}\n\nInsight:\n{insights_text}\n\nBuat laporannya.",
+                },
+            ],
+            temperature=0.8,
+            max_tokens=300,
+        )
+        return "📊 *Laporan Mingguan*\n\n" + response.choices[0].message.content.strip()
+    except Exception as e:
+        logging.error(f"Weekly report error: {e}")
+        return f"📊 Ringkasan minggu ini: {len(mems)} catatan. Mood: {mood_summary}. Topik: {topic_summary}."
+
+
 async def scheduler_loop(app):
+    global _consecutive_errors, _error_alerted
     while True:
         try:
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -143,7 +210,47 @@ async def scheduler_loop(app):
                         except Exception as e:
                             logging.error(f"Check-in send error: {e}")
 
+            # 4. Laporan mingguan + backup otomatis: tiap Minggu jam 19-21 WIB
+            if jakarta_now.weekday() == WEEKLY_WEEKDAY and WEEKLY_HOURS[0] <= jakarta_now.hour < WEEKLY_HOURS[1]:
+                for user_id in get_known_user_ids():
+                    state = weekly_state.setdefault(user_id, {})
+                    if state.get("last_sent") == today:
+                        continue
+                    if state.get("sched_date") != today:
+                        rand_minutes = random.randint(0, (WEEKLY_HOURS[1] - WEEKLY_HOURS[0]) * 60 - 1)
+                        state["sched_time"] = jakarta_now.replace(
+                            hour=WEEKLY_HOURS[0], minute=0, second=0, microsecond=0
+                        ) + timedelta(minutes=rand_minutes)
+                        state["sched_date"] = today
+                    if jakarta_now >= state["sched_time"]:
+                        try:
+                            report = generate_weekly_report(user_id)
+                            await app.bot.send_message(chat_id=user_id, text=report)
+                            backup = build_memory_backup_file(user_id)
+                            if backup:
+                                await app.bot.send_document(chat_id=user_id, document=backup)
+                            state["last_sent"] = today
+                        except Exception as e:
+                            logging.error(f"Weekly report send error: {e}")
+
+            # Loop selesai tanpa error fatal -> reset monitoring
+            if _consecutive_errors > 0:
+                _consecutive_errors = 0
+                _error_alerted = False
+
         except Exception as e:
             logging.error(f"Scheduler loop error: {e}")
+            _consecutive_errors += 1
+            # Monitoring: 3 error beruntun -> kirim alert sekali per kejadian
+            if _consecutive_errors >= 3 and not _error_alerted:
+                _error_alerted = True
+                try:
+                    for user_id in get_known_user_ids(limit=1):
+                        await app.bot.send_message(
+                            chat_id=user_id,
+                            text=f"⚠️ Bot mengalami {_consecutive_errors} error beruntun di scheduler.\nError terakhir: {e}\nKalau berlanjut, cek Railway logs ya.",
+                        )
+                except Exception as send_err:
+                    logging.error(f"Alert send error: {send_err}")
 
         await asyncio.sleep(60)
