@@ -7,6 +7,40 @@ from .storage import save_memory
 
 INSIGHT_TAG = "[INSIGHT:"
 
+# Prompt pendek untuk deteksi intent pengeluaran (hemat token)
+EXPENSE_DETECT_PROMPT = """Deteksi apakah pesan user ini mencatat PENGELUARAN uang.
+Contoh yang terdeteksi: "beli kopi 25rb", "tadi bayar makan 35k", "keluar 100000 buat bensin", "nyaordin gojek 50 ribu".
+Contoh yang TIDAK: "beli ilmu", "mahal banget", "uang gue habis" (tanpa angka pengeluaran aktual).
+
+Kalau terdeteksi, output JSON: {"amount": angka_rupiah, "item": "nama barang/jasa singkat", "category": "food|transport|shopping|bill|fun|other"}
+Kalau tidak, output: {}
+Hanya JSON, tanpa teks lain."""
+
+
+async def detect_expense(user_text: str):
+    """Deteksi pengeluaran dari chat natural. Return dict atau None."""
+    try:
+        response = ai_client.chat.completions.create(
+            model=AI_MODEL,
+            messages=[
+                {"role": "system", "content": EXPENSE_DETECT_PROMPT},
+                {"role": "user", "content": user_text},
+            ],
+            temperature=0.1,
+            max_tokens=80,
+        )
+        content = (response.choices[0].message.content or "").strip()
+        # Ambil bagian JSON saja kalau model menambah teks lain
+        if "{" in content:
+            content = content[content.index("{"):]
+            content = content[: content.rindex("}") + 1]
+        result = json.loads(content)
+        if result.get("amount"):
+            return result
+    except Exception as e:
+        logging.error(f"Detect expense error: {e}")
+    return None
+
 
 def parse_insight_block(insight_part: str, user_id: int, schedule_follow_up_fn):
     """Parse isi [INSIGHT: ...] lalu simpan memory & jadwalkan follow-up bila ada 'jeda'."""

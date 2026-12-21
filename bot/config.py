@@ -35,6 +35,7 @@ SUPABASE_ONBOARD_URL = f"{SUPABASE_URL}/rest/v1/onboarding_answers" if SUPABASE_
 SUPABASE_MEMORY_URL = f"{SUPABASE_URL}/rest/v1/user_memories" if SUPABASE_URL else None
 SUPABASE_FOLLOWUP_URL = f"{SUPABASE_URL}/rest/v1/follow_ups" if SUPABASE_URL else None
 SUPABASE_CAPSULE_URL = f"{SUPABASE_URL}/rest/v1/time_capsules" if SUPABASE_URL else None
+SUPABASE_EXPENSE_URL = f"{SUPABASE_URL}/rest/v1/expenses" if SUPABASE_URL else None
 
 SUPABASE_HEADERS = {
     "apikey": SUPABASE_KEY,

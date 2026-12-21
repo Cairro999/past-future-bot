@@ -10,6 +10,7 @@ from .config import (
     SUPABASE_MEMORY_URL,
     SUPABASE_FOLLOWUP_URL,
     SUPABASE_CAPSULE_URL,
+    SUPABASE_EXPENSE_URL,
     SUPABASE_HEADERS,
 )
 
@@ -177,6 +178,39 @@ def get_all_memories_full(user_id: int, limit: int = 1000):
         "order": "created_at.asc",
         "limit": str(limit),
         "select": "id,insight,topic,mood,importance,created_at",
+    })
+    return data if data else []
+
+
+# ---- expenses (tracking pengeluaran) ----
+
+def save_expense(user_id: int, amount: float, item: str = None, category: str = "other"):
+    supabase_post(SUPABASE_EXPENSE_URL, {
+        "user_id": user_id,
+        "amount": amount,
+        "item": item or "",
+        "category": category or "other",
+    })
+
+
+def get_expenses_since(user_id: int, days: int = 7, limit: int = 500):
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    data = supabase_get(SUPABASE_EXPENSE_URL, {
+        "user_id": f"eq.{user_id}",
+        "created_at": f"gte.{since}",
+        "order": "created_at.desc",
+        "limit": str(limit),
+        "select": "id,amount,item,category,created_at",
+    })
+    return data if data else []
+
+
+def get_recent_expenses(user_id: int, limit: int = 10):
+    data = supabase_get(SUPABASE_EXPENSE_URL, {
+        "user_id": f"eq.{user_id}",
+        "order": "created_at.desc",
+        "limit": str(limit),
+        "select": "id,amount,item,category,created_at",
     })
     return data if data else []
 

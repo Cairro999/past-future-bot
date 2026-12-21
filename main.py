@@ -4,7 +4,7 @@ from bot.config import TELEGRAM_BOT_TOKEN, ALLOWED_USER_IDS
 from bot.handlers import (
     start, set_past, set_future, set_now, onboard, cancel, capsule,
     memory_cmd, export_cmd, story_cmd, contrast_cmd, recall_cmd, mood_cmd,
-    handle_message, handle_photo,
+    spend_cmd, handle_message, handle_photo,
 )
 from bot.scheduler import scheduler_loop
 from bot.storage import get_known_user_ids
@@ -40,6 +40,7 @@ def main():
     app.add_handler(CommandHandler("contrast", contrast_cmd, filters=user_filter))
     app.add_handler(CommandHandler("recall", recall_cmd, filters=user_filter))
     app.add_handler(CommandHandler("mood", mood_cmd, filters=user_filter))
+    app.add_handler(CommandHandler("spend", spend_cmd, filters=user_filter))
     app.add_handler(MessageHandler(user_filter & filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(user_filter & filters.TEXT & ~filters.COMMAND, handle_message))
 

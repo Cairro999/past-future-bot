@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import logging
@@ -24,8 +25,9 @@ from .onboarding import (
     generate_persona_prompts,
     save_onboarding_qa,
 )
-from .insights import split_reply_and_insight, parse_insight_block, extract_insight_background
+from .insights import split_reply_and_insight, parse_insight_block, extract_insight_background, detect_expense
 from .scheduler import schedule_follow_up, save_capsule
+from .storage import save_expense, get_expenses_since
 
 # State onboarding di memori: user_id -> {"answers": [], "questions": [], "done": bool}
 user_onboarding = {}
@@ -62,6 +64,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "   contoh: /contrast karir\n"
         "/recall — bot bawa balik satu momen lama\n"
         "/mood — ringkasan mood 30 hari terakhir\n\n"
+        "*💰 Asisten:*\n"
+        "/spend — ringkasan pengeluaran minggu/bulan\n"
+        "/spend bulan — ringkasan 30 hari\n"
+        "   catat otomatis: chat \"beli kopi 25rb\" → tercatat\n\n"
         "*🎁 Ekstra:*\n"
         "/capsule [pesan] [tanggal YYYY-MM-DD] — pesan terkunci sampai tanggal itu\n"
         "   contoh: /capsule semoga aku udah lulus ya, 2027-06-01\n\n"
@@ -181,6 +187,34 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     filename = f"memory_export_{datetime.now():%Y%m%d_%H%M}.txt"
     await update.message.reply_document(document=buf, filename=filename)
     await update.message.reply_text(f"📤 {len(mems)} memory diekspor. Data ini milikmu.")
+
+
+# ---------- /spend ----------
+
+async def spend_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ringkasan pengeluaran. /spend (minggu) atau /spend bulan"""
+    user_id = update.effective_user.id
+    period = (context.args or ["minggu"])[0].lower()
+    days = 30 if period in ("bulan", "month") else 7
+    mems = get_expenses_since(user_id, days=days)
+    if not mems:
+        await update.message.reply_text(f"Belum ada catatan pengeluaran {period} ini. Chat aja natural: \"beli kopi 25rb\" — otomatis kecatat.")
+        return
+    total = sum(float(m.get("amount") or 0) for m in mems)
+    by_cat = {}
+    for m in mems:
+        cat = m.get("category") or "other"
+        by_cat[cat] = by_cat.get(cat, 0) + float(m.get("amount") or 0)
+    lines = [f"💰 Pengeluaran {period} ini: Rp{total:,.0f}".replace(",", "."), ""]
+    for cat, amt in sorted(by_cat.items(), key=lambda x: -x[1]):
+        lines.append(f"• {cat}: Rp{amt:,.0f}".replace(",", "."))
+    lines.append("")
+    lines.append(f"{len(mems)} transaksi terakhir:")
+    for m in mems[:5]:
+        t = (m.get("created_at") or "")[:10]
+        item = m.get("item") or "-"
+        lines.append(f"• [{t}] {item} — Rp{float(m.get('amount') or 0):,.0f}".replace(",", "."))
+    await update.message.reply_text("\n".join(lines))
 
 
 # ---------- /story ----------
@@ -356,6 +390,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     persona = get_persona(user_id)
     save_message(user_id, "user", user_text)
 
+    # Mode asisten: deteksi pengeluaran dari chat natural (di thread background)
+    expense_task = asyncio.create_task(asyncio.to_thread(detect_expense, user_text))
+
     history = get_recent_history(user_id, limit=10)
     memories = get_top_memories(user_id, limit=5)
     memories_text = "\n".join([f"- {m.get('insight', '')}" for m in memories]) if memories else ""
@@ -398,6 +435,24 @@ Jika tidak ada insight baru, jangan tambahkan apa pun."""
 
         save_message(user_id, "assistant", ai_reply)
         await update.message.reply_text(ai_reply)
+
+        # Mode asisten: kalau pesan tadi mengandung pengeluaran, catat & konfirmasi
+        try:
+            expense = await asyncio.wait_for(expense_task, timeout=15)
+            if expense:
+                save_expense(
+                    user_id,
+                    amount=float(expense.get("amount") or 0),
+                    item=expense.get("item") or "",
+                    category=expense.get("category") or "other",
+                )
+                item = expense.get("item") or "pengeluaran"
+                await update.message.reply_text(
+                    f"✅ Tercatat: {item} — Rp{float(expense.get('amount') or 0):,.0f}".replace(",", ".")
+                    + "\nCek rangkumannya: /spend"
+                )
+        except Exception as e:
+            logging.error(f"Expense detect error: {e}")
     except Exception as e:
         logging.error(f"AI error: {e}")
         await update.message.reply_text("Maaf, terjadi gangguan saat menghubungi AI. Coba lagi nanti.")
